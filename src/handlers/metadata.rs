@@ -422,17 +422,37 @@ pub fn get_schema_snapshot(id: Value, request_params: &Value) -> Value {
     }
 }
 
+fn parse_requested_tables(
+    request_params: &Value,
+) -> Result<Option<Vec<String>>, crate::error::PluginError> {
+    let Some(raw) = request_params.get("tables") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(items) = raw.as_array() else {
+        return Err(crate::error::PluginError::invalid_params(
+            "tables must be an array of table names",
+        ));
+    };
+    let mut tables = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Some(name) = item.as_str() else {
+            return Err(crate::error::PluginError::invalid_params(format!(
+                "tables[{index}] must be a table name string"
+            )));
+        };
+        tables.push(name.to_string());
+    }
+    Ok(Some(tables))
+}
+
 pub fn get_all_columns_batch(id: Value, request_params: &Value) -> Value {
-    let requested_tables = request_params
-        .get("tables")
-        .and_then(Value::as_array)
-        .map(|tables| {
-            tables
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        });
+    let requested_tables = match parse_requested_tables(request_params) {
+        Ok(tables) => tables,
+        Err(error) => return error_response(id, error.code, &error.message),
+    };
     match all_columns_by_table(request_params, requested_tables.as_deref(), false) {
         Ok(tables) => ok_response(id, json!(tables)),
         Err(error) => error_response(id, error.code, &error.message),

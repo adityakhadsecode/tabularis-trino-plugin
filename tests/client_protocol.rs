@@ -1256,6 +1256,105 @@ fn metadata_batch_methods_return_empty_collections_for_a_genuinely_empty_schema(
 }
 
 #[test]
+fn all_columns_batch_rejects_malformed_tables_filters_without_contacting_trino() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind idle mock coordinator");
+    listener
+        .set_nonblocking(true)
+        .expect("configure nonblocking listener");
+    let address = listener.local_addr().expect("listener address").to_string();
+
+    for (index, invalid_tables) in [
+        json!("orders"),
+        json!(42),
+        json!(true),
+        json!({"name": "orders"}),
+        json!([42]),
+        json!(["orders", 42]),
+        json!(["orders", null]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut params = batch_metadata_params(&format!("http://{address}"), "demo");
+        params["tables"] = invalid_tables.clone();
+
+        let response = metadata_handler::get_all_columns_batch(json!(100 + index), &params);
+
+        assert_eq!(
+            response["error"]["code"], -32602,
+            "expected -32602 for tables={invalid_tables}, got {response}"
+        );
+        assert!(
+            response.get("result").is_none(),
+            "unexpected result for tables={invalid_tables}: {response}"
+        );
+    }
+
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("malformed filters must not contact Trino")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn all_columns_batch_distinguishes_empty_omitted_and_multi_table_filters() {
+    // Explicit empty array returns an empty map without contacting Trino.
+    let idle_listener = TcpListener::bind("127.0.0.1:0").expect("bind idle listener");
+    idle_listener
+        .set_nonblocking(true)
+        .expect("configure nonblocking listener");
+    let idle_address = idle_listener
+        .local_addr()
+        .expect("idle listener address")
+        .to_string();
+    let mut empty_params = batch_metadata_params(&format!("http://{idle_address}"), "demo");
+    empty_params["tables"] = json!([]);
+    let empty_response = metadata_handler::get_all_columns_batch(json!(201), &empty_params);
+    assert_eq!(empty_response["result"], json!({}));
+    assert_eq!(
+        idle_listener
+            .accept()
+            .expect_err("empty tables array must not contact Trino")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    // Omitted filter queries full-schema metadata without a table_name IN clause.
+    let full_server = MockServer::start(vec![batch_columns_response(json!([
+        ["customers", "id", "bigint", "NO", null],
+        ["orders", "id", "bigint", "NO", null]
+    ]))]);
+    let full_params = batch_metadata_params(&format!("http://{}", full_server.address), "demo");
+    let full_response = metadata_handler::get_all_columns_batch(json!(202), &full_params);
+    let full_keys: Vec<&str> = full_response["result"]
+        .as_object()
+        .expect("result object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(full_keys, vec!["customers", "orders"]);
+    let full_requests = full_server.finish();
+    assert!(!full_requests[0].contains("table_name IN"));
+
+    // Multi-table filter restricts the SQL query and returns all requested keys.
+    let multi_server = MockServer::start(vec![batch_columns_response(json!([
+        ["customers", "id", "bigint", "NO", null],
+        ["orders", "total", "double", "YES", null]
+    ]))]);
+    let mut multi_params =
+        batch_metadata_params(&format!("http://{}", multi_server.address), "demo");
+    multi_params["tables"] = json!(["orders", "customers"]);
+    let multi_response = metadata_handler::get_all_columns_batch(json!(203), &multi_params);
+    assert_eq!(multi_response["result"]["orders"][0]["name"], "total");
+    assert_eq!(multi_response["result"]["customers"][0]["name"], "id");
+    let multi_requests = multi_server.finish();
+    assert!(multi_requests[0].contains("table_name IN ('orders', 'customers')"));
+}
+
+#[test]
 fn get_views_returns_view_names_in_the_selected_schema() {
     let server = MockServer::start(vec![MockResponse::json(
         "POST",
