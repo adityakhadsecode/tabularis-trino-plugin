@@ -69,26 +69,53 @@ fn main() {
                 continue;
             }
         };
-        let method = request.get("method").and_then(serde_json::Value::as_str);
-        if method == Some("cancel") {
-            if let Some(id) = request.get("params").and_then(|params| params.get("id")) {
-                if let Some((cancellation, _)) = queries
-                    .get(&id.to_string())
-                    .filter(|(cancellation, _)| cancellation.mark_cancelled())
-                {
-                    let cancellation = cancellation.clone();
-                    let id = id.clone();
-                    cancellation_workers.push(thread::spawn(move || {
-                        if let Err(error) = cancellation.delete_current_query() {
-                            eprintln!("failed to cancel Trino query {id}: {error}");
-                        }
-                    }));
+        let Some(method) = rpc::valid_request_method(&request) else {
+            if !write_response(&stdout, rpc::handle_line(trimmed)) {
+                break;
+            }
+            continue;
+        };
+        if method == "cancel" {
+            let outcome = match rpc::parse_cancel_target(&request) {
+                Ok(target_id) => {
+                    let cancelled = queries
+                        .get(&target_id.to_string())
+                        .filter(|(cancellation, task)| {
+                            !task.is_finished() && cancellation.mark_cancelled()
+                        })
+                        .map(|(cancellation, _)| cancellation.clone());
+                    if let Some(cancellation) = cancelled {
+                        let target_id = target_id.clone();
+                        cancellation_workers.push(thread::spawn(move || {
+                            if let Err(error) = cancellation.delete_current_query() {
+                                eprintln!("failed to cancel Trino query {target_id}: {error}");
+                            }
+                        }));
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                }
+                Err(message) => Err(message),
+            };
+            // Notifications have no `id` member and stay silent (JSON-RPC 2.0 §4.1);
+            // requests — including explicit `"id": null` — receive one reply.
+            if let Some(request_id) = request.get("id") {
+                let response = match outcome {
+                    Ok(cancelled) => rpc::ok_response(
+                        request_id.clone(),
+                        serde_json::json!({ "cancelled": cancelled }),
+                    ),
+                    Err(message) => rpc::error_response(request_id.clone(), -32602, message),
+                };
+                if !write_response(&stdout, Some(response)) {
+                    break;
                 }
             }
             continue;
         }
 
-        if method == Some("execute_query") {
+        if method == "execute_query" {
             let id = request
                 .get("id")
                 .cloned()
@@ -109,7 +136,7 @@ fn main() {
             continue;
         }
 
-        if method.is_some_and(rpc::uses_coordinator_for_metadata) {
+        if rpc::uses_coordinator_for_metadata(method) {
             if metadata_tx.try_send(trimmed.to_string()).is_err() {
                 // A notification has no `id` member and must never be answered,
                 // so the busy error is only for requests — `id: null` included,

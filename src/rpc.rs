@@ -25,6 +25,30 @@ pub fn uses_coordinator_for_metadata(method: &str) -> bool {
     )
 }
 
+/// Extract the method name from a valid JSON-RPC 2.0 request envelope.
+///
+/// JSON-RPC 2.0 §5.1 requires `"jsonrpc": "2.0"` and a string `"method"`.
+pub fn valid_request_method(request: &Value) -> Option<&str> {
+    if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return None;
+    }
+    request.get("method").and_then(Value::as_str)
+}
+
+/// Extract the cancellation target request ID from a `cancel` message's `params`.
+pub fn parse_cancel_target(request: &Value) -> Result<&Value, &'static str> {
+    let params = match request.get("params") {
+        None | Some(Value::Null) => return Err("missing required parameter 'id'"),
+        Some(Value::Object(params)) => params,
+        Some(_) => return Err("'params' must be an object containing 'id'"),
+    };
+    match params.get("id") {
+        Some(target @ (Value::Number(_) | Value::String(_))) => Ok(target),
+        None | Some(Value::Null) => Err("missing required parameter 'id'"),
+        Some(_) => Err("cancellation target 'id' must be a string or number"),
+    }
+}
+
 /// Parse one JSON-RPC line and return the response value (serialised
 /// downstream by `main.rs`), or `None` when the line is a notification.
 /// Never panics — parse errors and method failures are surfaced as JSON-RPC
@@ -53,11 +77,9 @@ pub fn handle_line_with_cancellation(
     // JSON-RPC 2.0 §5.1: a request without the "2.0" version or a string
     // method is an Invalid Request (-32600), not a notification or an
     // unknown method.
-    let method = request.get("method").and_then(Value::as_str);
-    if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || method.is_none() {
+    let Some(method) = valid_request_method(&request) else {
         return Some(error_response(id, -32600, "Invalid Request"));
-    }
-    let method = method.expect("validated above");
+    };
 
     // JSON-RPC 2.0 §4.1: a request object without an `id` member is a
     // notification — dispatch it, but never answer. An explicit `"id": null`
@@ -150,4 +172,45 @@ pub fn not_implemented(id: Value, method: &str) -> Value {
         -32601,
         &format!("method '{method}' is not implemented by this plugin yet"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_request_method_requires_v2_envelope_and_string_method() {
+        assert_eq!(
+            valid_request_method(&json!({"jsonrpc": "2.0", "method": "cancel"})),
+            Some("cancel")
+        );
+        assert_eq!(
+            valid_request_method(&json!({"jsonrpc": "1.0", "method": "cancel"})),
+            None
+        );
+        assert_eq!(valid_request_method(&json!({"method": "cancel"})), None);
+        assert_eq!(
+            valid_request_method(&json!({"jsonrpc": "2.0", "method": 42})),
+            None
+        );
+        assert_eq!(valid_request_method(&json!(["not", "an", "object"])), None);
+    }
+
+    #[test]
+    fn parse_cancel_target_accepts_scalar_ids_and_rejects_missing_or_invalid() {
+        assert_eq!(
+            parse_cancel_target(&json!({"params": {"id": 42}})),
+            Ok(&json!(42))
+        );
+        assert_eq!(
+            parse_cancel_target(&json!({"params": {"id": "query-1"}})),
+            Ok(&json!("query-1"))
+        );
+        assert!(parse_cancel_target(&json!({})).is_err());
+        assert!(parse_cancel_target(&json!({"params": null})).is_err());
+        assert!(parse_cancel_target(&json!({"params": {}})).is_err());
+        assert!(parse_cancel_target(&json!({"params": {"id": null}})).is_err());
+        assert!(parse_cancel_target(&json!({"params": [42]})).is_err());
+        assert!(parse_cancel_target(&json!({"params": {"id": true}})).is_err());
+    }
 }

@@ -221,11 +221,204 @@ fn query_notification_still_runs_and_stays_silent() {
 fn cancellation_notification_stays_silent() {
     let mut run = Run::spawn();
     run.send(json!({"jsonrpc": "2.0", "method": "cancel", "params": {"id": 1}}));
+    run.send(json!({"jsonrpc": "2.0", "method": "cancel"}));
+    run.send(json!({"jsonrpc": "2.0", "method": "cancel", "params": {"id": null}}));
     run.send(json!({"jsonrpc": "2.0", "method": "ping", "id": 9}));
 
     let replies = run.finish();
     assert_eq!(replies.len(), 1, "unexpected replies: {replies:?}");
     assert_eq!(replies[0]["id"], json!(9));
+    assert_eq!(replies[0]["result"], Value::Null);
+}
+
+#[test]
+fn cancellation_requests_reply_for_numeric_string_and_null_ids() {
+    let mut run = Run::spawn();
+    run.send(json!({"jsonrpc": "2.0", "method": "cancel", "id": 41, "params": {"id": 5}}));
+    run.send(
+        json!({"jsonrpc": "2.0", "method": "cancel", "id": "cancel-req", "params": {"id": "q-5"}}),
+    );
+    run.send(json!({"jsonrpc": "2.0", "method": "cancel", "id": null, "params": {"id": 5}}));
+    run.send(json!({"jsonrpc": "2.0", "method": "ping", "id": 42}));
+
+    let replies = run.finish();
+    assert_eq!(replies.len(), 4, "unexpected replies: {replies:?}");
+    assert_eq!(
+        replies[0],
+        json!({"jsonrpc": "2.0", "id": 41, "result": {"cancelled": false}})
+    );
+    assert_eq!(
+        replies[1],
+        json!({"jsonrpc": "2.0", "id": "cancel-req", "result": {"cancelled": false}})
+    );
+    assert_eq!(
+        replies[2],
+        json!({"jsonrpc": "2.0", "id": null, "result": {"cancelled": false}})
+    );
+    assert_eq!(
+        replies[3],
+        json!({"jsonrpc": "2.0", "id": 42, "result": null})
+    );
+}
+
+#[test]
+fn cancellation_requests_reject_missing_or_invalid_targets_and_envelopes() {
+    let mut run = Run::spawn();
+    run.send(json!({"jsonrpc": "2.0", "method": "cancel", "id": 1}));
+    run.send(json!({"jsonrpc": "2.0", "method": "cancel", "id": "missing", "params": {}}));
+    run.send(json!({"jsonrpc": "2.0", "method": "cancel", "id": null, "params": {"id": null}}));
+    run.send(json!({"jsonrpc": "2.0", "method": "cancel", "id": 2, "params": [5]}));
+    run.send(json!({"jsonrpc": "2.0", "method": "cancel", "id": 3, "params": {"id": true}}));
+    run.send(json!({"jsonrpc": "1.0", "method": "cancel", "id": 4, "params": {"id": 5}}));
+    run.send(json!({"method": "cancel", "params": {"id": 5}}));
+    run.send(json!({"jsonrpc": "2.0", "method": "ping", "id": 5}));
+
+    let replies = run.finish();
+    assert_eq!(replies.len(), 8, "unexpected replies: {replies:?}");
+    let expected_ids = [json!(1), json!("missing"), Value::Null, json!(2), json!(3)];
+    for (reply, expected_id) in replies[..5].iter().zip(expected_ids) {
+        assert_eq!(reply.get("id"), Some(&expected_id), "reply: {reply}");
+        assert_eq!(reply["error"]["code"], json!(-32602), "reply: {reply}");
+    }
+    assert_eq!(replies[5]["id"], json!(4));
+    assert_eq!(replies[5]["error"]["code"], json!(-32600));
+    assert_eq!(replies[6]["id"], Value::Null);
+    assert_eq!(replies[6]["error"]["code"], json!(-32600));
+    assert_eq!(
+        replies[7],
+        json!({"jsonrpc": "2.0", "id": 5, "result": null})
+    );
+}
+
+#[test]
+fn cancellation_request_cancels_active_mock_query_and_keeps_ping_responsive() {
+    let (listener, host) = coordinator();
+    let (get_started_tx, get_started_rx) = std::sync::mpsc::channel();
+    let (delete_started_tx, delete_started_rx) = std::sync::mpsc::channel();
+    let (release_delete_tx, release_delete_rx) = std::sync::mpsc::channel();
+    let (release_page_tx, release_page_rx) = std::sync::mpsc::channel();
+
+    let server = thread::spawn(move || {
+        let mut submit = accept(&listener, Duration::from_secs(5));
+        assert!(read_request(&submit).starts_with("POST /v1/statement "));
+        reply(&mut submit, &json!({"nextUri": "/v1/statement/q/1"}));
+
+        let page = accept(&listener, Duration::from_secs(5));
+        assert!(read_request(&page).starts_with("GET /v1/statement/q/1 "));
+        get_started_tx.send(()).unwrap();
+
+        let mut cancel = accept(&listener, Duration::from_secs(5));
+        assert!(read_request(&cancel).starts_with("DELETE /v1/statement/q/1 "));
+        delete_started_tx.send(()).unwrap();
+
+        // Hold DELETE open until the plugin has answered both the cancel
+        // request and a subsequent ping.
+        release_delete_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("DELETE released after cancel reply and ping");
+        write!(
+            cancel,
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+
+        release_page_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("page GET released after cancelled query reply");
+        drop(page);
+    });
+
+    let mut run = Run::spawn();
+    let stdout = run.child.stdout.take().expect("stdout piped");
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let value: Value =
+                serde_json::from_str(&line.expect("stdout line")).expect("json reply");
+            reply_tx.send(value).expect("deliver reply");
+        }
+    });
+
+    run.send(json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "execute_query",
+        "params": {
+            "params": {"host": host},
+            "query": "SELECT 1",
+        },
+    }));
+    get_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("query should reach result page poll");
+
+    run.send(json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "cancel",
+        "params": {"id": 42},
+    }));
+    delete_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("cancel request should trigger DELETE");
+
+    let cancel_reply = reply_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("cancel request should reply while DELETE is pending");
+    assert_eq!(
+        cancel_reply,
+        json!({"jsonrpc": "2.0", "id": 99, "result": {"cancelled": true}})
+    );
+
+    // A second cancel request for the same query returns cancelled: false.
+    run.send(json!({
+        "jsonrpc": "2.0",
+        "id": 100,
+        "method": "cancel",
+        "params": {"id": 42},
+    }));
+    let duplicate_reply = reply_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("duplicate cancel request should reply");
+    assert_eq!(
+        duplicate_reply,
+        json!({"jsonrpc": "2.0", "id": 100, "result": {"cancelled": false}})
+    );
+
+    // Unrelated requests stay responsive while DELETE is still in flight.
+    run.send(json!({"jsonrpc": "2.0", "id": 101, "method": "ping"}));
+    let ping_reply = reply_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ping should reply while DELETE is pending");
+    assert_eq!(
+        ping_reply,
+        json!({"jsonrpc": "2.0", "id": 101, "result": null})
+    );
+
+    release_delete_tx.send(()).unwrap();
+    let query_reply = reply_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("cancelled query should reply after DELETE succeeds");
+    assert_eq!(query_reply["id"], json!(42));
+    assert_eq!(query_reply["error"]["code"], json!(-32800));
+    release_page_tx.send(()).unwrap();
+
+    drop(run.input.take());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = run.child.try_wait().expect("poll plugin") {
+            assert!(status.success(), "plugin exited with {status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "plugin did not exit after EOF");
+        thread::sleep(Duration::from_millis(10));
+    }
+    reader.join().expect("stdout reader completes");
+    assert!(
+        reply_rx.try_recv().is_err(),
+        "no extra replies should follow after clean shutdown"
+    );
+    server.join().expect("mock coordinator completes");
 }
 
 #[test]
